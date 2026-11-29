@@ -16,3 +16,6 @@ jobs:
 
       - name: py_compile (warnings are errors)
         run: python -W error::SyntaxWarning -m py_compile tnl-node.py
+
+      - name: Run agent tests
+        run: python -m unittest -v
