@@ -1397,6 +1397,7 @@ def rotation_loop():
                 if _restart_pending.is_set():
                     continue
                 rotate_once()
+                _direction_resume()
         except Exception as e:
             logline(f"rotate loop: {e}")
 
@@ -2106,6 +2107,183 @@ def op_ping(d):
             "stats": stats}
 
 
+DIRECTION_GROUP = 5525068
+_direction_report = ({}, {})
+
+
+def _direction_validate(routes):
+    if not isinstance(routes, dict):
+        raise ValueError("invalid directional routes")
+    nets = set()
+    for rid, plan in routes.items():
+        if (not re.fullmatch("[0-9a-f]{12}", rid) or not isinstance(plan, dict)
+                or plan.get("role") not in ("entry", "exit", "relay")):
+            raise ValueError("invalid directional endpoint")
+        net = ipaddress.IPv4Network(str(plan.get("subnet", "")))
+        private = any(net.subnet_of(ipaddress.IPv4Network(s)) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+        if (net.prefixlen != 30 or not private or net in nets
+                or type(plan.get("mtu")) is not int or not 576 <= plan["mtu"] <= 9000):
+            raise ValueError("invalid directional network or MTU")
+        nets.add(net)
+        lanes = {"entry": (("down",), ("up",)), "exit": (("up",), ("down", "via")), "relay": (("via",), ("down",))}
+        for side, allowed in zip(("rx", "tx"), lanes[plan["role"]]):
+            port = plan.get(side)
+            if (not isinstance(port, dict) or port.get("lane") not in allowed or not isinstance(port.get("dev"), str)
+                    or not NAME_RE.fullmatch(port["dev"]) or len(port["dev"]) > 15):
+                raise ValueError("invalid directional leg")
+            local, remote = (ipaddress.ip_address(str(port.get(k, ""))) for k in ("local", "remote"))
+            outer = port.get("outer")
+            if (local.version != remote.version or local == remote or not isinstance(outer, list)
+                    or len(outer) != 2 or not all(isinstance(v, str) and is_ipv4(v) for v in outer)):
+                raise ValueError("invalid directional leg")
+    return routes
+
+
+def _direction_mac(rid, role):
+    value = hashlib.sha256(rid.encode()).digest()[:4]
+    return "02:" + ":".join("%02x" % x for x in value) + ":" + {"entry": "01", "exit": "02", "relay": "03"}[role]
+
+
+def _direction_live():
+    return {link["ifname"]: link for link in json.loads(must(["ip", "-j", "-d", "addr", "show"])[1])}
+
+
+def _direction_owned(link):
+    return (str(link.get("group")) == str(DIRECTION_GROUP)
+            and re.fullmatch("dt[0-9a-f]{12}[udv]?", link["ifname"])
+            and link.get("linkinfo", {}).get("info_kind") in ("bridge", "gretap", "ip6gretap"))
+
+
+def _direction_drop(devices):
+    for link in sorted(devices, key=lambda x: -len(x["ifname"])):
+        if _direction_owned(link):
+            must(["ip", "link", "del", "dev", link["ifname"]])
+
+
+def _direction_geometry(rid, plan, live, prefixes, members):
+    bridge = "dt" + rid
+    legs = []
+    for port in (plan["rx"], plan["tx"]):
+        if members[port["dev"]] != port["outer"]:
+            raise ValueError("member_changed")
+        base = live.get(port["dev"], {})
+        if "UP" not in base.get("flags", ()) or not any(a["local"] == port["local"] for a in base.get("addr_info", ())):
+            raise ValueError("member_missing")
+        ipv6 = ":" in port["local"]
+        if plan["mtu"] + (62 if ipv6 else 42) > base["mtu"]:
+            raise ValueError("member_mtu")
+        key = int.from_bytes(hashlib.sha256((rid + port["lane"]).encode()).digest()[:4], "big")
+        legs.append((bridge + port["lane"][0], "ip6gretap" if ipv6 else "gretap", key, port))
+    for name in (bridge, legs[0][0], legs[1][0]):
+        if name in live and not _direction_owned(live[name]):
+            raise ValueError("device_busy")
+    net = ipaddress.IPv4Network(plan["subnet"])
+    if any(dev != bridge and net.overlaps(prefix) for dev, prefix in prefixes):
+        raise ValueError("subnet_busy")
+    return bridge, legs, net
+
+
+def _direction_apply(rid, plan, live, prefixes, members, fdb, neighbours):
+    bridge, legs, net = _direction_geometry(rid, plan, live, prefixes, members)
+    role, mtu = plan["role"], plan["mtu"]
+    own_mac = _direction_mac(rid, role)
+    target_mac = _direction_mac(rid, "exit" if role == "entry" else "entry")
+    local, peer = (str(net[1]), str(net[2])) if role == "entry" else (str(net[2]), str(net[1]))
+    current = live.get(bridge, {})
+    stamp = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    good = current.get("ifalias") == stamp and current.get("address") == own_mac and current.get("mtu") == mtu
+    good = good and "UP" in current.get("flags", ())
+    if role != "relay":
+        good = good and any(a["local"] == local and a["prefixlen"] == 30 for a in current.get("addr_info", ()))
+    for name, kind, key, port in legs:
+        link = live.get(name, {})
+        info = link.get("linkinfo", {})
+        data, slave = info.get("info_data", {}), info.get("info_slave_data", {})
+        good = (good and "UP" in link.get("flags", ()) and link.get("master") == bridge and link.get("mtu") == mtu
+                and info.get("info_kind") == kind and link.get("link") == port["dev"]
+                and data.get("local") == port["local"] and data.get("remote") == port["remote"]
+                and data.get("okey") == str(ipaddress.IPv4Address(key)) and data.get("ikey") == data.get("okey")
+                and all(slave.get(k) is False for k in ("learning", "flood", "mcast_flood", "bcast_flood")))
+    if not good:
+        _direction_drop(x for n, x in live.items() if n.startswith(bridge))
+        must(["ip", "link", "add", "name", bridge, "group", str(DIRECTION_GROUP), "address", own_mac,
+              "type", "bridge", "stp_state", "0", "mcast_snooping", "0"])
+        for name, kind, key, port in legs:
+            args = ["ip", "link", "add", "name", name, "group", str(DIRECTION_GROUP), "type", kind,
+                    "local", port["local"], "remote", port["remote"], "key", str(key), "dev", port["dev"]]
+            if kind == "ip6gretap":
+                args.extend(["encaplimit", "none"])
+            must(args)
+            must(["ip", "link", "set", name, "mtu", str(mtu), "master", bridge])
+            must(["ip", "link", "set", name, "type", "bridge_slave", "learning", "off", "flood", "off",
+                  "mcast_flood", "off", "bcast_flood", "off"])
+            must(["ip", "link", "set", name, "up"])
+        must(["ip", "link", "set", bridge, "mtu", str(mtu), "up"])
+        if role != "relay":
+            must(["ip", "addr", "add", local + "/30", "dev", bridge])
+    if not good or (legs[1][0], target_mac) not in fdb:
+        must(["bridge", "fdb", "replace", target_mac, "dev", legs[1][0], "master", "static"])
+    if role != "relay" and (not good or (bridge, peer, target_mac) not in neighbours):
+        must(["ip", "neigh", "replace", peer, "lladdr", target_mac, "nud", "permanent", "dev", bridge])
+    if not good:
+        must(["ip", "link", "set", bridge, "alias", stamp])
+
+
+def _direction_reconcile(routes):
+    global _direction_report
+    errors = {}
+    live = _direction_live()
+    old = [x for x in live.values() if _direction_owned(x) and x["ifname"][2:14] not in routes]
+    _direction_drop(old)
+    for link in old:
+        del live[link["ifname"]]
+    prefixes = {(link["ifname"], ipaddress.ip_interface("%s/%s" % (a["local"], a["prefixlen"])).network)
+                for link in live.values() for a in link.get("addr_info", ()) if routes and a["family"] == "inet"}
+    if routes:
+        for route in json.loads(must(["ip", "-j", "-4", "route", "show", "table", "main"])[1]):
+            if route.get("dst", "default") != "default":
+                prefixes.add((route.get("dev", ""), ipaddress.IPv4Network(route["dst"], strict=False)))
+    fdb = {(x["ifname"], x["mac"]) for x in json.loads(must(["bridge", "-j", "fdb", "show"])[1])
+           if x.get("state") == "static" and x.get("master") and not x.get("vlan")} if routes else set()
+    neighbours = {(x["dev"], x["dst"], x["lladdr"]) for x in json.loads(must(["ip", "-j", "neigh", "show"])[1])
+                  if "PERMANENT" in x.get("state", ()) and x.get("lladdr")} if routes else set()
+    members = {}
+    for dev in {p[side]["dev"] for p in routes.values() for side in ("rx", "tx")}:
+        cfg = read_config(dev) or {}
+        members[dev] = [cfg.get("local_ip"), cfg.get("remote_ip")]
+    for rid, plan in routes.items():
+        try:
+            _direction_apply(rid, plan, live, prefixes, members, fdb, neighbours)
+        except (RuntimeError, ValueError) as e:
+            errors[rid] = str(e) if isinstance(e, ValueError) else "kernel"
+            _direction_drop(x for x in _direction_live().values() if x["ifname"].startswith("dt" + rid))
+    _direction_report = (routes, errors)
+    if not routes:
+        os.remove(_direction_file())
+
+
+def _direction_file():
+    return os.path.join(CONFIG_DIR, "directional.state")
+
+
+def _direction_resume():
+    try:
+        with open(_direction_file()) as f:
+            routes = _direction_validate(json.load(f))
+    except FileNotFoundError:
+        return
+    _direction_reconcile(routes)
+
+
+def op_directional(d):
+    if "previous" in d and d["previous"] != _direction_report[0]:
+        return {"ok": False, "error": "directional snapshot changed"}
+    routes = _direction_validate(d["routes"])
+    _write_json_durable(_direction_file(), routes)
+    _direction_reconcile(routes)
+    return {"ok": True, "errors": _direction_report[1]}
+
+
 def op_list(d):
     cfgs = public_configs()
     with _health_lock:
@@ -2127,8 +2305,10 @@ def op_list(d):
             sports[nm] = st["path"]["sport"]
         if st["rot"]["sport"]:
             rots[nm] = st["rot"]
+    routes, route_errors = _direction_report
     return {"configs": cfgs, "health": {c["name"]: hc.get(c["name"], {"up": None}) for c in cfgs},
-            "pools": pools, "sports": sports, "rots": rots, "ct": _ct_pressure()}
+            "pools": pools, "sports": sports, "rots": rots, "ct": _ct_pressure(),
+            "directional": routes, "direction_errors": route_errors}
 
 
 def op_tunnel(d):
@@ -3071,6 +3251,8 @@ def op_core_restart(d):
 
 
 def op_wipe(d):
+    if os.path.exists(_direction_file()):
+        op_directional({"routes": {}})
     for c in raw_configs():
         try:
             teardown_config(c)
@@ -3952,6 +4134,7 @@ def op_kernel_tune(d):
 
 
 OPS = {"ping": op_ping, "list": op_list, "check": op_check, "tunnel": op_tunnel,
+       "directional": op_directional,
        "portfw": op_portfw, "portfw-edit": op_portfw_edit, "portfw-next": op_portfw_next,
        "delete": op_delete, "update": op_update, "wipe": op_wipe,
        "portcheck": op_portcheck, "speedtest": op_speedtest, "edge-status": op_edge_status,
@@ -3967,6 +4150,7 @@ READ_ONLY = {"ping", "list", "check", "portcheck", "edge-status", "peer-status"}
 UNLOCKED = {"speedtest"}
 
 WIRE = {
+    "dr": "directional",
     "pg": "ping", "ls": "list", "ck": "check", "mk": "tunnel", "dl": "delete",
     "up": "update", "wz": "wipe", "pf": "portfw", "pe": "portfw-edit", "pn": "portfw-next",
     "pc": "portcheck", "sd": "speedtest", "es": "edge-status", "ps": "peer-status", "pl": "peer-select",
@@ -4551,6 +4735,7 @@ def serve():
         time.sleep(1)
     try:
         apply_all()
+        _direction_resume()
     except Exception as e:
         logline(f"startup apply_all: {e}")
     try:
