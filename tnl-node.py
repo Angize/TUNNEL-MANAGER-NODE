@@ -671,7 +671,13 @@ def _core_config(cfg):
         overhead += (40 if cipher == "xchacha20-poly1305" else 28) + 12
     if transport in ("udp", "raw") and bool(cfg.get("fec")):
         overhead += 13
-    mtu = max(576, base_mtu(cfg.get("iface")) - overhead)
+    iface = cfg.get("iface")
+    uplink_mtu = base_mtu(iface)
+    if cfg.get("raw_down_local") and cfg["raw_down_local"] != cfg["local_ip"]:
+        down_iface = iface_for_ip(cfg["raw_down_local"])
+        if down_iface and down_iface != iface:
+            uplink_mtu = min(uplink_mtu, base_mtu(down_iface))
+    mtu = max(576, uplink_mtu - overhead)
     corecfg = {
         "role": cfg.get("role"),
         "transport": transport,
@@ -694,6 +700,10 @@ def _core_config(cfg):
     if transport == "raw" and str(cfg.get("role")) == "server" and cfg.get("peer_src_ips"):
         corecfg["peer_src_ips"] = cfg["peer_src_ips"]
     if transport == "raw":
+        if cfg.get("raw_down_local"):
+            corecfg.update(raw_down_local=cfg["raw_down_local"], raw_down_peer=cfg["raw_down_peer"])
+            if cfg["role"] == "server":
+                corecfg["peer"] = cfg["remote_ip"]
         corecfg["raw_profile"] = raw_profile
         if raw_down != raw_profile:
             corecfg["raw_profile_down"] = raw_down
@@ -1140,7 +1150,7 @@ def _ct_pressure():
 
 def _ct_bypass_peers(cfg):
     out = []
-    for v in ([cfg.get("remote_ip")] + list(cfg.get("peer_ips") or [])
+    for v in ([cfg.get("remote_ip"), cfg.get("raw_down_peer")] + list(cfg.get("peer_ips") or [])
               + list(cfg.get("peer_src_ips") or [])):
         ip = str(v or "").split(":")[0].strip()
         if is_ipv4(ip) and ip not in out:
@@ -1161,10 +1171,27 @@ def _raw_rule_tag(cfg):
     return ["-m", "comment", "--comment", RULE_OWNER_PREFIX + name]
 
 
+def _fixed_raw_legs(cfg):
+    up, down = _raw_pair(cfg)
+    upload = (cfg["local_ip"], cfg["remote_ip"], up)
+    download = (cfg["raw_down_local"], cfg["raw_down_peer"], down)
+    return (upload, download) if cfg["role"] == "client" else (download, upload)
+
+
 def _ct_bypass_rules(cfg):
     tag = _raw_rule_tag(cfg)
     if tag is None:
         return []
+    if cfg.get("raw_down_local"):
+        (src, dst, tx), (local, peer, rx) = _fixed_raw_legs(cfg)
+        out = []
+        if tx in PORTED_RAW_PROFILES:
+            out.append(("raw", "OUTPUT", ["-s", src, "-d", dst, "-p", tx] + tag + ["-j", "NOTRACK"]))
+        if rx in PORTED_RAW_PROFILES:
+            match = ["-s", peer, "-d", local, "-p", rx] + tag
+            out.extend((("filter", "INPUT", match + ["-j", "ACCEPT"]),
+                        ("raw", "PREROUTING", match + ["-j", "NOTRACK"])))
+        return out
     profs = [p for p in dict.fromkeys(_raw_pair(cfg)) if p in PORTED_RAW_PROFILES]
     out = []
     for ip in _ct_bypass_peers(cfg):
@@ -1178,12 +1205,17 @@ def _ct_bypass_rules(cfg):
 def _split_rx_rules(cfg):
     tag = _raw_rule_tag(cfg)
     up, down = _raw_pair(cfg)
-    if tag is None or down == up:
+    if tag is None or (down == up and not cfg.get("raw_down_local")):
         return []
     rx = down if str(cfg.get("role")) == "client" else up
     num = (rx == "bare" and cfg.get("raw_proto")) or RAW_PROTO_NUM.get(rx, 0)
     if not num:
         return []
+    if cfg.get("raw_down_local"):
+        if cfg.get("conntrack_bypass") and rx in PORTED_RAW_PROFILES:
+            return []
+        _, (local, peer, _) = _fixed_raw_legs(cfg)
+        return [("filter", "INPUT", ["-s", peer, "-d", local, "-p", str(num)] + tag + ["-j", "ACCEPT"])]
     return [("filter", "INPUT", ["-s", ip, "-p", str(num)] + tag + ["-j", "ACCEPT"]) for ip in _ct_bypass_peers(cfg)]
 
 
@@ -2321,7 +2353,8 @@ def op_tunnel(d):
         raise ValueError("bad ip")
     if ip2int(self_ip) == ip2int(peer_ip):
         raise ValueError("self and peer IP are identical")
-    if self_ip not in local_ips_flat():
+    local_ips = local_ips_flat()
+    if self_ip not in local_ips:
         raise ValueError(f"{self_ip} is not a local IP on this node")
     subnet = d["subnet"]
     if not valid_cidr(subnet, want6=(ttype == "sit")):
@@ -2532,6 +2565,14 @@ def op_tunnel(d):
                         obj["srv_ech_key"] = ek
                         obj["srv_ech_conf"] = ec
         if transport == "raw":
+            dl = d.get("raw_down_local") or self_ip
+            dp = d.get("raw_down_peer") or peer_ip
+            if (dl, dp) != (self_ip, peer_ip):
+                if dl not in local_ips or not is_ipv4(dl) or not is_ipv4(dp) or dl == dp:
+                    raise ValueError("invalid RAW download addresses")
+                if any(d.get(k) for k in ("peer_ips", "src_ips", "pool_listen", "peer_src_ips")):
+                    raise ValueError("fixed RAW download addresses cannot use rotating endpoints")
+                obj.update(raw_down_local=dl, raw_down_peer=dp)
             profile, down = _raw_pair(d)
             if profile not in RAW_HEADER_LEN:
                 raise ValueError("bad raw_profile")

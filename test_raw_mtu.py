@@ -65,6 +65,43 @@ class RawMtuTest(unittest.TestCase):
                 self.assertEqual(cfg.get("raw_profile_down", up), down)
                 self.assertEqual(cfg["mtu"], min(PROFILE_MTU[up], PROFILE_MTU[down]))
 
+    def test_single_tunnel_keeps_both_endpoint_pairs_after_reapply(self):
+        for role, local, peer in (("client", "192.0.2.2", "192.0.2.1"), ("server", "192.0.2.1", "192.0.2.2")):
+            with self.subTest(role=role), patch.object(node, "all_ips", return_value={"eth0": [local, "192.0.2.9"]}):
+                cfg = self.apply(role, raw_profile="ah", raw_profile_down="esp",
+                                 raw_down_local="192.0.2.9", raw_down_peer="198.51.100.10")
+                self.assertEqual(cfg["tun_name"], "core1")
+                self.assertEqual(cfg["peer"], peer)
+                self.assertEqual(cfg["bind_ip" if role == "client" else "listen"], local)
+                self.assertEqual((cfg["raw_down_local"], cfg["raw_down_peer"]), ("192.0.2.9", "198.51.100.10"))
+                node.apply_all()
+                self.assertEqual(cfg, self.core_config())
+                with self.assertRaises(ValueError):
+                    self.apply(role, raw_down_local="203.0.113.99")
+                self.assertEqual(cfg, self.core_config())
+                self.assertNotIn("raw_down_local", self.apply(role))
+
+    def test_secondary_interface_mtu_and_directional_firewall_rules(self):
+        ips = {"eth0": ["192.0.2.2"], "eth1": ["192.0.2.9"]}
+        def mtu(args):
+            self.assertEqual(args[:3], ["ip", "link", "show"])
+            return 0, "mtu " + str({"eth0": 1500, "eth1": 1400}[args[3]]), ""
+        with patch.object(node, "all_ips", return_value=ips), patch.object(node, "run", side_effect=mtu):
+            cfg = self.apply(raw_profile="udp", raw_profile_down="tcp", raw_down_local="192.0.2.9",
+                             raw_down_peer="198.51.100.10", conntrack_bypass=True)
+            self.assertEqual(cfg["mtu"], 1241)
+            saved = node.read_config("core1")
+            rules = [(table, chain, rule[:6]) for table, chain, rule in node._ct_bypass_rules(saved)]
+            self.assertEqual(rules, [
+                ("raw", "OUTPUT", ["-s", "192.0.2.2", "-d", "192.0.2.1", "-p", "udp"]),
+                ("filter", "INPUT", ["-s", "198.51.100.10", "-d", "192.0.2.9", "-p", "tcp"]),
+                ("raw", "PREROUTING", ["-s", "198.51.100.10", "-d", "192.0.2.9", "-p", "tcp"]),
+            ])
+            self.assertEqual(node._split_rx_rules(saved), [])
+            self.apply(raw_profile="ah", raw_profile_down="esp", raw_down_local="192.0.2.9", raw_down_peer="198.51.100.10")
+            rule, = node._split_rx_rules(node.read_config("core1"))
+            self.assertEqual(rule[2][:6], ["-s", "198.51.100.10", "-d", "192.0.2.9", "-p", "50"])
+
     def test_edit_and_reapply_use_current_settings_and_uplink(self):
         self.assertEqual(self.apply()["mtu"], 1373)
         self.assertEqual(self.apply(raw_profile="esp", raw_profile_down="ah")["mtu"], 1349)
