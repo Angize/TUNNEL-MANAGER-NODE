@@ -1,0 +1,17 @@
+from test_raw_mtu import CoreConfigFixture, node
+
+
+class HttpDirectReturn(CoreConfigFixture):
+    def test_origin_tracks_listener_and_stays_separate_from_edge(self):
+        fields = dict(transport="ws", cdn_carrier="http", ws_tls=True, ws_host="cdn.example.org",
+                      edge_ip="203.0.113.20:443", port=25303, http_direct_return=True)
+        for role in ("client", "server"):
+            cfg = self.apply(role, **fields)
+            self.assertEqual(cfg["http_direct_origin"], "192.0.2.1:25303")
+            self.assertEqual(cfg["peer"] if role == "client" else cfg["listen"],
+                             "203.0.113.20:443" if role == "client" else cfg["http_direct_origin"])
+            self.assertTrue(node.read_config("core1")["http_direct_return"])
+        for override in (dict(cdn_carrier="grpc"), dict(cipher="none"), dict(ws_tls=False)):
+            with self.assertRaises(ValueError):
+                self.apply(**dict(fields, **override))
+        self.assertNotIn("http_direct_origin", self.apply(**dict(fields, http_direct_return=False)))
