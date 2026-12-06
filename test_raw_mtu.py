@@ -19,7 +19,7 @@ PROFILE_MTU = {
 }
 
 
-class RawMtuTest(unittest.TestCase):
+class CoreConfigFixture(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -54,6 +54,7 @@ class RawMtuTest(unittest.TestCase):
         with (self.root / "core" / "core1" / "core.json").open() as f:
             return json.load(f)
 
+class RawMtuTest(CoreConfigFixture):
     def test_every_profile_pair_on_both_ends(self):
         self.assertEqual(PROFILE_MTU.keys(), node.RAW_HEADER_LEN.keys())
         self.assertEqual(PROFILE_MTU.keys(), node.RAW_PROTO_NUM.keys())

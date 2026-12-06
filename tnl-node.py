@@ -731,6 +731,9 @@ def _core_config(cfg):
         cdn = cfg.get("cdn_carrier")
         if cdn:
             corecfg["cdn_carrier"] = cdn
+            if cfg.get("http_direct_return"):
+                origin = cfg["local_ip"] if cfg["role"] == "server" else cfg["remote_ip"]
+                corecfg["http_direct_origin"] = f"{origin}:{cfg['port']}"
 
             if cfg.get("role") == "client":
                 _shape = ("http_streams",)
@@ -2446,6 +2449,11 @@ def op_tunnel(d):
         if transport not in ("udp", "tcp", "raw", "ws"):
             raise ValueError("bad core transport")
         obj["transport"] = transport
+        if _as_bool(d.get("http_direct_return")):
+            if (transport != "ws" or d.get("cdn_carrier") != "http" or cipher == "none" or d.get("srv_cert")
+                    or (role == "client" and not _as_bool(d.get("ws_tls")))):
+                raise ValueError("invalid direct HTTP return configuration")
+            obj["http_direct_return"] = True
 
         def _clean_pool(key):
             out = [str(x).strip() for x in (d.get(key) or []) if str(x).strip()]
