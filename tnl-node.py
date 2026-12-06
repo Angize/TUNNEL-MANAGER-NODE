@@ -1769,7 +1769,7 @@ def _read_net(cfgs):
             net[nm] = v
     routes, errors = _direction_report
     for rid, plan in routes.items():
-        name = "dt" + rid
+        name = plan["name"]
         if plan["role"] == "entry" and rid not in errors and name in raw:
             net[name] = raw[name]
     trx = ttx = 0
@@ -2145,17 +2145,22 @@ def op_ping(d):
 
 
 DIRECTION_GROUP = 5525068
+_DIRECTION_NAME = r"route[1-9][0-9]{0,8}"
 _direction_report = ({}, {})
 
 
 def _direction_validate(routes):
     if not isinstance(routes, dict):
         raise ValueError("invalid directional routes")
-    nets = set()
+    nets, names = set(), set()
     for rid, plan in routes.items():
         if (not re.fullmatch("[0-9a-f]{12}", rid) or not isinstance(plan, dict)
                 or plan.get("role") not in ("entry", "exit", "relay")):
             raise ValueError("invalid directional endpoint")
+        name = plan.get("name")
+        if not isinstance(name, str) or not re.fullmatch(_DIRECTION_NAME, name) or name in names:
+            raise ValueError("invalid directional name")
+        names.add(name)
         net = ipaddress.IPv4Network(str(plan.get("subnet", "")))
         private = any(net.subnet_of(ipaddress.IPv4Network(s)) for s in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
         if (net.prefixlen != 30 or not private or net in nets
@@ -2187,7 +2192,7 @@ def _direction_live():
 
 def _direction_owned(link):
     return (str(link.get("group")) == str(DIRECTION_GROUP)
-            and re.fullmatch("dt[0-9a-f]{12}[udv]?", link["ifname"])
+            and re.fullmatch(_DIRECTION_NAME + "[udv]?", link["ifname"])
             and link.get("linkinfo", {}).get("info_kind") in ("bridge", "gretap", "ip6gretap"))
 
 
@@ -2197,8 +2202,12 @@ def _direction_drop(devices):
             must(["ip", "link", "del", "dev", link["ifname"]])
 
 
+def _direction_devices(name, live):
+    return (live[key] for key in (name, name + "u", name + "d", name + "v") if key in live)
+
+
 def _direction_geometry(rid, plan, live, prefixes, members):
-    bridge = "dt" + rid
+    bridge = plan["name"]
     legs = []
     for port in (plan["rx"], plan["tx"]):
         if members[port["dev"]] != port["outer"]:
@@ -2242,7 +2251,7 @@ def _direction_apply(rid, plan, live, prefixes, members, fdb, neighbours):
                 and data.get("okey") == str(ipaddress.IPv4Address(key)) and data.get("ikey") == data.get("okey")
                 and all(slave.get(k) is False for k in ("learning", "flood", "mcast_flood", "bcast_flood")))
     if not good:
-        _direction_drop(x for n, x in live.items() if n.startswith(bridge))
+        _direction_drop(_direction_devices(bridge, live))
         must(["ip", "link", "add", "name", bridge, "group", str(DIRECTION_GROUP), "address", own_mac,
               "type", "bridge", "stp_state", "0", "mcast_snooping", "0"])
         for name, kind, key, port in legs:
@@ -2270,7 +2279,8 @@ def _direction_reconcile(routes):
     global _direction_report
     errors = {}
     live = _direction_live()
-    old = [x for x in live.values() if _direction_owned(x) and x["ifname"][2:14] not in routes]
+    wanted = {p["name"] for p in routes.values()}
+    old = [x for x in live.values() if _direction_owned(x) and x["ifname"].rstrip("udv") not in wanted]
     _direction_drop(old)
     for link in old:
         del live[link["ifname"]]
@@ -2293,7 +2303,7 @@ def _direction_reconcile(routes):
             _direction_apply(rid, plan, live, prefixes, members, fdb, neighbours)
         except (RuntimeError, ValueError) as e:
             errors[rid] = str(e) if isinstance(e, ValueError) else "kernel"
-            _direction_drop(x for x in _direction_live().values() if x["ifname"].startswith("dt" + rid))
+            _direction_drop(_direction_devices(plan["name"], _direction_live()))
     _direction_report = (routes, errors)
     if not routes:
         os.remove(_direction_file())
@@ -2326,7 +2336,7 @@ def op_directional_check(d):
     if not plan:
         return {"ok": False, "error": "direction_not_ready"}
     subnet = ipaddress.IPv4Network(plan["subnet"])
-    hits, sent, rtt = tun_probe("dt" + d["id"], str(subnet[1]) + "/30", None)
+    hits, sent, rtt = tun_probe(plan["name"], str(subnet[1]) + "/30", None)
     if not _direction_probe_plan(d, "entry"):
         return {"ok": False, "error": "direction_not_ready"}
     if not sent:
@@ -3630,7 +3640,7 @@ def op_speedtest(d):
     device = local = None
     if "plan" in d:
         plan = _direction_probe_plan(d, "exit" if mode == "serve" else "entry")
-        if not plan or name != "dt" + d["id"]:
+        if not plan or name != plan["name"]:
             return {"ok": False, "error": "direction_not_ready"}
         subnet = ipaddress.IPv4Network(plan["subnet"])
         if mode == "run" and d.get("peer_ip") != str(subnet[2]):

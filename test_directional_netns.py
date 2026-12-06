@@ -12,7 +12,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 RID = "1a2b3c4d5e6f"
-BRIDGE = "dt" + RID
+BRIDGE = "route1"
 
 
 def run(*args, data=None):
@@ -68,6 +68,11 @@ def handle(action, directory):
             run("mount", "-t", "tmpfs", "tmpfs", "/etc")
         result = mod.OPS["portfw"](plan)
         assert result["ok"], result
+    elif action == "bad-name":
+        before = Path(mod._direction_file()).read_bytes()
+        with unittest.TestCase().assertRaisesRegex(ValueError, "invalid directional name"):
+            mod.OPS["directional"]({"routes": plan})
+        assert Path(mod._direction_file()).read_bytes() == before
     elif action == "conflict":
         result = mod.OPS["directional"]({"routes": plan})
         assert result["errors"] == {RID: "subnet_busy"}, result
@@ -139,7 +144,7 @@ with socket.create_connection(('192.0.2.1', 41377), timeout=5) as s:
             ns(role, "ip", "link", "set", "lo", "up")
             if role == "relay":
                 ns(role, "iptables", "-P", "FORWARD", "DROP")
-        plan = {role: {"role": role, "mtu": 1280, "subnet": "10.243.84.0/30"} for role in roles}
+        plan = {role: {"name": BRIDGE, "role": role, "mtu": 1280, "subnet": "10.243.84.0/30"} for role in roles}
         for i, (lane, start, end) in enumerate(links, 1):
             net = ipaddress.ip_network("fd77:%d::/64" % i if ipv6 and lane == "down" else "10.97.%d.0/30" % i)
             names = [lane + "a", lane + "b"]
@@ -170,6 +175,25 @@ with socket.create_connection(('192.0.2.1', 41377), timeout=5) as s:
                 before = idx(role)
                 apply(role, "resume", {RID: plan[role]})
                 self.assertEqual(idx(role), before, ("spurious rebuild", role))
+            neighbour = dict(plan["entry"], name="route10", subnet="10.243.84.4/30")
+            other = {"abcdef123456": neighbour}
+            apply("entry", "set", {RID: plan["entry"], **other})
+            def neighbour_indices():
+                return {d["ifname"]: d["ifindex"] for d in json.loads(ns("entry", "ip", "-j", "link", "show"))
+                        if d["ifname"] in ("route10", "route10u", "route10d")}
+            indices = neighbour_indices()
+            self.assertEqual(len(indices), 3)
+            for invalid in ("route0", "route01", "route1000000000", "route10u", BRIDGE):
+                apply("entry", "bad-name", {RID: plan["entry"], "abcdef123456": dict(neighbour, name=invalid)})
+            broken = dict(plan["entry"], subnet="10.97.1.0/30")
+            apply("entry", "conflict", {RID: broken, **other})
+            self.assertEqual(neighbour_indices(), indices)
+            apply("entry", "set", {RID: dict(plan["entry"], generation="new"), **other})
+            self.assertEqual(neighbour_indices(), indices)
+            apply("entry", "set", other)
+            self.assertEqual(neighbour_indices(), indices)
+            apply("entry", "set", {RID: plan["entry"]})
+            self.assertEqual(neighbour_indices(), {})
             def packets(role, lane, key):
                 device = BRIDGE + lane[0]
                 rec = json.loads(ns(role, "ip", "-j", "-s", "link", "show", device))[0]
@@ -244,7 +268,7 @@ with socket.create_connection(('192.0.2.1', 41377), timeout=5) as s:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] in ("set", "resume", "portfw", "conflict", "changed", "probe", "serve", "speed"):
+    if len(sys.argv) == 3 and sys.argv[1] in ("set", "resume", "portfw", "conflict", "changed", "probe", "serve", "speed", "bad-name"):
         handle(sys.argv[1], sys.argv[2])
     else:
         unittest.main()

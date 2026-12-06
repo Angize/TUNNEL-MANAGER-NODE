@@ -19,3 +19,11 @@ jobs:
 
       - name: Run agent tests
         run: python -m unittest -v
+
+      - name: Exercise directional interfaces in isolated namespaces
+        run: |
+          sudo mkdir -p /run/netns
+          sudo unshare --mount --net --propagation private sh -ec '
+            mount -t tmpfs tmpfs /run/netns
+            TNL_DIRECTION_NETNS=1 python3 -m unittest -v test_directional_netns
+          '
