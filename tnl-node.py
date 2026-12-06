@@ -734,6 +734,8 @@ def _core_config(cfg):
             if cfg.get("http_direct_return"):
                 origin = cfg["local_ip"] if cfg["role"] == "server" else cfg["remote_ip"]
                 corecfg["http_direct_origin"] = f"{origin}:{cfg['port']}"
+                if cfg.get("http_direct_upload"):
+                    corecfg["http_direct_upload"] = True
 
             if cfg.get("role") == "client":
                 _shape = ("http_streams",)
@@ -2454,6 +2456,8 @@ def op_tunnel(d):
                     or (role == "client" and not _as_bool(d.get("ws_tls")))):
                 raise ValueError("invalid direct HTTP return configuration")
             obj["http_direct_return"] = True
+            if role == "client" and _as_bool(d.get("http_direct_upload")):
+                obj["http_direct_upload"] = True
 
         def _clean_pool(key):
             out = [str(x).strip() for x in (d.get(key) or []) if str(x).strip()]

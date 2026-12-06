@@ -15,3 +15,13 @@ class HttpDirectReturn(CoreConfigFixture):
             with self.assertRaises(ValueError):
                 self.apply(**dict(fields, **override))
         self.assertNotIn("http_direct_origin", self.apply(**dict(fields, http_direct_return=False)))
+
+
+    def test_direct_upload_is_emitted_only_by_the_dialing_node(self):
+        base = dict(transport="ws", cdn_carrier="http", ws_tls=True, ws_host="cdn.example.org",
+                    edge_ip="203.0.113.20:443", port=25303, http_direct_return=True)
+        for enabled in (True, False):
+            for role in ("client", "server"):
+                cfg = self.apply(role, **base, http_direct_upload=enabled)
+                self.assertEqual(bool(cfg.get("http_direct_upload")), role == "client" and enabled)
+                self.assertEqual(cfg, node._core_config(node.read_config("core1")))
