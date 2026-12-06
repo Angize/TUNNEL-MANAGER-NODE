@@ -1767,6 +1767,11 @@ def _read_net(cfgs):
         v = raw.get(nm)
         if v:
             net[nm] = v
+    routes, errors = _direction_report
+    for rid, plan in routes.items():
+        name = "dt" + rid
+        if plan["role"] == "entry" and rid not in errors and name in raw:
+            net[name] = raw[name]
     trx = ttx = 0
     seen = False
     ifs = list_ifaces()
@@ -2305,6 +2310,28 @@ def _direction_resume():
     except FileNotFoundError:
         return
     _direction_reconcile(routes)
+
+
+def _direction_probe_plan(d, role):
+    rid = d.get("id")
+    routes, errors = _direction_report
+    plan = routes.get(rid) if isinstance(rid, str) else None
+    if not plan or plan["role"] != role or plan != d.get("plan") or rid in errors:
+        return None
+    return plan
+
+
+def op_directional_check(d):
+    plan = _direction_probe_plan(d, "entry")
+    if not plan:
+        return {"ok": False, "error": "direction_not_ready"}
+    subnet = ipaddress.IPv4Network(plan["subnet"])
+    hits, sent, rtt = tun_probe("dt" + d["id"], str(subnet[1]) + "/30", None)
+    if not _direction_probe_plan(d, "entry"):
+        return {"ok": False, "error": "direction_not_ready"}
+    if not sent:
+        return {"ok": False, "error": "direction_probe_unavailable"}
+    return {"ok": True, "received": hits, "sent": sent, "rtt_ms": rtt}
 
 
 def op_directional(d):
@@ -3541,16 +3568,18 @@ def _speed_serve(s, rule, secs, ipt):
             _ipt_del_all("filter", "INPUT", rule, ipt=ipt)
 
 
-def _speed_dir(mode, ip, port, src, secs, streams):
+def _speed_dir(mode, ip, port, src, secs, streams, device=None):
     got = [0] * streams
     span = [None] * streams
 
     def one(i):
+        c = socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM)
         try:
-            c = socket.create_connection((ip, port), timeout=10, source_address=(src, 0))
-        except OSError:
-            return
-        try:
+            if device:
+                c.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
+            c.settimeout(10)
+            c.bind((src, 0))
+            c.connect((ip, port))
             c.settimeout(secs + 15)
             c.sendall(mode)
             t0 = time.time()
@@ -3598,10 +3627,22 @@ def op_speedtest(d):
     name = _req_name(d)
     secs = min(SPEED_MAX_SECS, max(3, int(d["secs"])))
     mode = str(d.get("mode") or "")
+    device = local = None
+    if "plan" in d:
+        plan = _direction_probe_plan(d, "exit" if mode == "serve" else "entry")
+        if not plan or name != "dt" + d["id"]:
+            return {"ok": False, "error": "direction_not_ready"}
+        subnet = ipaddress.IPv4Network(plan["subnet"])
+        if mode == "run" and d.get("peer_ip") != str(subnet[2]):
+            raise ValueError("invalid directional peer")
+        local = str(subnet[2] if mode == "serve" else subnet[1])
+        device = name
     if mode == "serve":
-        ip = _tun_ip(name)
+        ip = local or _tun_ip(name)
         s = socket.socket(socket.AF_INET6 if ":" in ip else socket.AF_INET, socket.SOCK_STREAM)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if device:
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, device.encode())
         s.bind((ip, 0))
         s.listen(SPEED_MAX_STREAMS * 2)
         port = s.getsockname()[1]
@@ -3614,13 +3655,13 @@ def op_speedtest(d):
         if not _speed_lock.acquire(blocking=False):
             raise ValueError("a speed test is already running on this node")
         try:
-            return _speed_run(d, name, secs)
+            return _speed_run(d, name, secs, local or _tun_ip(name), device)
         finally:
             _speed_lock.release()
     raise ValueError("bad mode")
 
 
-def _speed_run(d, name, secs):
+def _speed_run(d, name, secs, src, device):
     ip = str(d.get("peer_ip") or "")
     port = int(d.get("port") or 0)
     try:
@@ -3630,9 +3671,8 @@ def _speed_run(d, name, secs):
     if not 1 <= port <= 65535:
         raise ValueError("bad peer")
     streams = min(SPEED_MAX_STREAMS, max(1, int(d["streams"])))
-    src = _tun_ip(name)
-    up, nup = _speed_dir(b"U", ip, port, src, secs, streams)
-    down, ndown = _speed_dir(b"D", ip, port, src, secs, streams)
+    up, nup = _speed_dir(b"U", ip, port, src, secs, streams, device)
+    down, ndown = _speed_dir(b"D", ip, port, src, secs, streams, device)
     if not nup and not ndown:
         raise ValueError("nothing reached %s:%d over %s -- the far end is not listening or the "
                          "tunnel is not carrying" % (ip, port, name))
@@ -4175,7 +4215,7 @@ def op_kernel_tune(d):
 
 
 OPS = {"ping": op_ping, "list": op_list, "check": op_check, "tunnel": op_tunnel,
-       "directional": op_directional,
+       "directional": op_directional, "directional-check": op_directional_check,
        "portfw": op_portfw, "portfw-edit": op_portfw_edit, "portfw-next": op_portfw_next,
        "delete": op_delete, "update": op_update, "wipe": op_wipe,
        "portcheck": op_portcheck, "speedtest": op_speedtest, "edge-status": op_edge_status,
@@ -4187,11 +4227,11 @@ OPS = {"ping": op_ping, "list": op_list, "check": op_check, "tunnel": op_tunnel,
        "kernel-tune": op_kernel_tune,
        "link-enable": op_link_enable, "core-restart": op_core_restart,
        "front": op_front}
-READ_ONLY = {"ping", "list", "check", "portcheck", "edge-status", "peer-status"}
+READ_ONLY = {"ping", "list", "check", "directional-check", "portcheck", "edge-status", "peer-status"}
 UNLOCKED = {"speedtest"}
 
 WIRE = {
-    "dr": "directional",
+    "dr": "directional", "dc": "directional-check",
     "pg": "ping", "ls": "list", "ck": "check", "mk": "tunnel", "dl": "delete",
     "up": "update", "wz": "wipe", "pf": "portfw", "pe": "portfw-edit", "pn": "portfw-next",
     "pc": "portcheck", "sd": "speedtest", "es": "edge-status", "ps": "peer-status", "pl": "peer-select",
