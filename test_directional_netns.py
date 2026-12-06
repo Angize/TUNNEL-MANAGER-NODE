@@ -36,10 +36,29 @@ def agent():
 def handle(action, directory):
     mod = agent()
     mod.CONFIG_DIR = directory
-    plan = json.load(sys.stdin)
+    plan = json.loads(sys.stdin.readline())
     if action == "set":
         result = mod.OPS[mod.WIRE["dr"]]({"routes": plan})
         assert not result["errors"], result
+    elif action in ("probe", "serve", "speed"):
+        mod._direction_resume()
+        spec = mod._direction_report[0][RID]
+        req = dict(id=RID, name=BRIDGE, plan=spec, secs=3, streams=1)
+        net = mod.OPS["ping"]({})["stats"]["net"]
+        assert (BRIDGE in net) == (spec["role"] == "entry"), net
+        assert not mod.OPS[mod.WIRE["dc"]](dict(req, plan={}))["ok"]
+        if action == "probe":
+            result = mod.OPS[mod.WIRE["dc"]](req)
+            assert result["ok"], result
+            print(json.dumps(dict(result, net=net[BRIDGE])))
+        elif action == "serve":
+            result = mod.OPS[mod.WIRE["sd"]](dict(req, mode="serve"))
+            assert result["ok"], result
+            print(json.dumps(result), flush=True)
+            sys.stdin.readline()
+        else:
+            result = mod.OPS[mod.WIRE["sd"]](dict(req, mode="run", peer_ip=plan["ip"], port=plan["port"]))
+            print(json.dumps(result))
     elif action == "portfw":
         local_conf = Path(directory) / "sysctl.conf"
         local_conf.touch()
@@ -137,7 +156,7 @@ with socket.create_connection(('192.0.2.1', 41377), timeout=5) as s:
             def apply(role, action, desired):
                 folder = Path(temp) / role
                 folder.mkdir(exist_ok=True)
-                ns(role, sys.executable, __file__, action, str(folder), data=json.dumps(desired))
+                return ns(role, sys.executable, __file__, action, str(folder), data=json.dumps(desired))
             def idx(role):
                 return json.loads(ns(role, "ip", "-j", "link", "show", BRIDGE))[0]["ifindex"]
             for role in roles:
@@ -167,6 +186,37 @@ with socket.create_connection(('192.0.2.1', 41377), timeout=5) as s:
             delta = [b-a for a,b in zip(before, after)]
             self.assertTrue(all(v >= 4 for v in delta), (proof, delta))
             print("packet deltas", dict(zip(["/".join(p) for p in proof], delta)), flush=True)
+            probe = json.loads(apply("entry", "probe", {}))
+            self.assertGreater(probe["received"], 0, probe)
+            self.assertEqual(probe["received"], probe["sent"])
+            self.assertIsNotNone(probe["rtt_ms"])
+            self.assertTrue(all(v > 0 for v in probe["net"]), probe)
+            with subprocess.Popen(["ip", "netns", "exec", "exit", sys.executable, __file__, "serve", str(Path(temp) / "exit")],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as server:
+                try:
+                    server.stdin.write("{}\n")
+                    server.stdin.flush()
+                    address = json.loads(server.stdout.readline())
+                    speed = json.loads(apply("entry", "speed", address))
+                    self.assertTrue(speed["ok"] and speed["up_mbit"] > 0 and speed["down_mbit"] > 0, speed)
+                finally:
+                    server.stdin.close()
+                    server.wait(timeout=10)
+            net = json.loads(apply("entry", "probe", {}))["net"]
+            self.assertTrue(all(b > a for a, b in zip(probe["net"], net)), (net, probe))
+            print("route diagnostics", three, probe, speed, net, flush=True)
+            firewall = "ip6tables" if ipv6 else "iptables"
+            drop = ("OUTPUT", "-o", plan[roles[-1]]["tx"]["dev"], "-p", "gre", "-j", "DROP")
+            ns(roles[-1], firewall, "-I", *drop)
+            probe = json.loads(apply("entry", "probe", {}))
+            self.assertGreater(probe["sent"], 0)
+            self.assertEqual(probe["received"], 0)
+            ns(roles[-1], firewall, "-D", *drop)
+            for role in roles:
+                before = idx(role)
+                plan[role]["generation"] = "rebuild"
+                apply(role, "set", {RID: plan[role]})
+                self.assertNotEqual(idx(role), before)
             self.phone(temp)
             ns("entry", "ip", "neigh", "del", "10.243.84.2", "dev", BRIDGE)
             apply("entry", "resume", {RID: plan["entry"]})
@@ -194,7 +244,7 @@ with socket.create_connection(('192.0.2.1', 41377), timeout=5) as s:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] in ("set", "resume", "portfw", "conflict", "changed"):
+    if len(sys.argv) == 3 and sys.argv[1] in ("set", "resume", "portfw", "conflict", "changed", "probe", "serve", "speed"):
         handle(sys.argv[1], sys.argv[2])
     else:
         unittest.main()
