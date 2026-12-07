@@ -2494,7 +2494,7 @@ def op_tunnel(d):
                     raise ValueError("cdn_carrier grpc requires ws_tls")
                 if _cdn != "ws":
                     obj["cdn_carrier"] = _cdn
-                _up_max = {"http_up_workers": 16, "http_up_batch_kb": 512, "http_up_rate": 1000,
+                _up_max = {"http_up_workers": 96, "http_up_batch_kb": 512, "http_up_rate": 1000,
                            "http_streams": 16}
                 for _k in ("http_up_workers", "http_up_batch_kb", "http_up_rate", "http_streams"):
                     if _k in d:
