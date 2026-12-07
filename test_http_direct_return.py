@@ -26,6 +26,16 @@ class HttpDirectReturn(CoreConfigFixture):
         with self.assertRaises(ValueError):
             self.apply("client", http_up_workers=97, **fields)
 
+    def test_independent_paths_are_persisted_and_emitted_for_both_roles(self):
+        for carrier in ("http", "ws", "grpc"):
+            for role in ("client", "server"):
+                for up in ("direct", "stream", "chunked"):
+                    for down in ("direct", "stream", "chunked"):
+                        cfg = self.apply(role, transport="ws", cdn_carrier=carrier, ws_tls=True, ws_host="cdn.example.org",
+                                         edge_ip="203.0.113.20:443", port=25303, http_direct_return=True, cdn_uplink=up, cdn_downlink=down)
+                        self.assertEqual((cfg["cdn_uplink"],cfg["cdn_downlink"]), (up,down))
+                        self.assertEqual(cfg,node._core_config(node.read_config("core1")))
+
     def test_download_method_reaches_both_cores(self):
         for carrier in ("http", "ws", "grpc"):
             for mode in ("stream", "chunked"):
