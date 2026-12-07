@@ -16,6 +16,15 @@ class HttpDirectReturn(CoreConfigFixture):
                 self.apply(**dict(fields, **override))
         self.assertNotIn("http_direct_origin", self.apply(**dict(fields, http_direct_return=False)))
 
+    def test_parallel_upload_limit_reaches_persisted_and_emitted_config(self):
+        fields = dict(transport="ws", cdn_carrier="http", ws_tls=True, ws_host="cdn.example.org",
+                      edge_ip="203.0.113.20:443", port=25303, http_direct_return=True)
+        for role in ("client", "server"):
+            cfg = self.apply(role, http_up_workers=96, **fields)
+            self.assertEqual(node.read_config("core1")["http_up_workers"], 96)
+            self.assertEqual(cfg["http_up_workers"], 96)
+        with self.assertRaises(ValueError):
+            self.apply("client", http_up_workers=97, **fields)
 
     def test_download_method_reaches_both_cores(self):
         for carrier in ("http", "ws", "grpc"):
