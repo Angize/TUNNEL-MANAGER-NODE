@@ -745,6 +745,8 @@ def _core_config(cfg):
         if cfg.get("http_direct_return"):
             origin = cfg["local_ip"] if cfg["role"] == "server" else cfg["remote_ip"]
             corecfg["http_direct_origin"] = f"{origin}:{cfg['port']}"
+            if "cdn_uplink" in cfg:
+                corecfg.update(cdn_uplink=cfg["cdn_uplink"], cdn_downlink=cfg["cdn_downlink"])
             if "cdn_download_mode" in cfg:
                 corecfg["cdn_download_mode"] = cfg["cdn_download_mode"]
             if cfg.get("http_direct_upload"):
@@ -2458,6 +2460,11 @@ def op_tunnel(d):
                     or (role == "client" and not _as_bool(d.get("ws_tls")))):
                 raise ValueError("invalid direct CDN configuration")
             obj["http_direct_return"] = True
+            if "cdn_uplink" in d or "cdn_downlink" in d:
+                paths = (d.get("cdn_uplink"), d.get("cdn_downlink"))
+                if any(path not in ("direct", "stream", "chunked") for path in paths) or _as_bool(d.get("http_direct_upload")) or d.get("cdn_download_mode"):
+                    raise ValueError("invalid CDN paths")
+                obj["cdn_uplink"], obj["cdn_downlink"] = paths
             if "cdn_download_mode" in d:
                 mode = d["cdn_download_mode"]
                 if mode not in ("stream", "chunked") or not _as_bool(d.get("http_direct_upload")):
@@ -2509,7 +2516,8 @@ def op_tunnel(d):
             if _as_bool(d.get("ws_tls")):
                 obj["ws_tls"] = True
                 _has_pool = bool(d.get("ws_edge_ips")) and bool(d.get("ws_edge_snis"))
-                if role == "client" and not obj.get("ws_host") and not _has_pool:
+                direct_only = obj.get("cdn_uplink") == obj.get("cdn_downlink") == "direct"
+                if role == "client" and not obj.get("ws_host") and not _has_pool and not direct_only:
                     raise ValueError("ws_tls requires ws_host")
                 ech = str(d.get("ws_ech") or "").strip()
                 if ech:
