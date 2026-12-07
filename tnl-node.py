@@ -745,6 +745,8 @@ def _core_config(cfg):
         if cfg.get("http_direct_return"):
             origin = cfg["local_ip"] if cfg["role"] == "server" else cfg["remote_ip"]
             corecfg["http_direct_origin"] = f"{origin}:{cfg['port']}"
+            if "cdn_download_mode" in cfg:
+                corecfg["cdn_download_mode"] = cfg["cdn_download_mode"]
             if cfg.get("http_direct_upload"):
                 corecfg["http_direct_upload"] = True
 
@@ -2456,6 +2458,11 @@ def op_tunnel(d):
                     or (role == "client" and not _as_bool(d.get("ws_tls")))):
                 raise ValueError("invalid direct CDN configuration")
             obj["http_direct_return"] = True
+            if "cdn_download_mode" in d:
+                mode = d["cdn_download_mode"]
+                if mode not in ("stream", "chunked") or not _as_bool(d.get("http_direct_upload")):
+                    raise ValueError("invalid CDN download mode")
+                obj["cdn_download_mode"] = mode
             if role == "client" and _as_bool(d.get("http_direct_upload")):
                 obj["http_direct_upload"] = True
 

@@ -17,6 +17,16 @@ class HttpDirectReturn(CoreConfigFixture):
         self.assertNotIn("http_direct_origin", self.apply(**dict(fields, http_direct_return=False)))
 
 
+    def test_download_method_reaches_both_cores(self):
+        for carrier in ("http", "ws", "grpc"):
+            for mode in ("stream", "chunked"):
+                for role in ("server", "client"):
+                    cfg = self.apply(role, transport="ws", cdn_carrier=carrier, ws_tls=True, ws_host="cdn.example.org",
+                                     port=25303, edge_ip="203.0.113.20:443", http_direct_return=True, http_direct_upload=True,
+                                     cdn_download_mode=mode)
+                    self.assertEqual(cfg["cdn_download_mode"], mode)
+                    self.assertEqual(cfg, node._core_config(node.read_config("core1")))
+
     def test_direct_upload_is_emitted_only_by_the_dialing_node(self):
         base = dict(transport="ws", ws_tls=True, ws_host="cdn.example.org",
                     edge_ip="203.0.113.20:443", port=25303, http_direct_return=True)
