@@ -731,12 +731,6 @@ def _core_config(cfg):
         cdn = cfg.get("cdn_carrier")
         if cdn:
             corecfg["cdn_carrier"] = cdn
-            if cfg.get("http_direct_return"):
-                origin = cfg["local_ip"] if cfg["role"] == "server" else cfg["remote_ip"]
-                corecfg["http_direct_origin"] = f"{origin}:{cfg['port']}"
-                if cfg.get("http_direct_upload"):
-                    corecfg["http_direct_upload"] = True
-
             if cfg.get("role") == "client":
                 _shape = ("http_streams",)
                 if cdn == "http":
@@ -748,6 +742,12 @@ def _core_config(cfg):
             for _k in _shape:
                 if cfg.get(_k):
                     corecfg[_k] = cfg[_k]
+        if cfg.get("http_direct_return"):
+            origin = cfg["local_ip"] if cfg["role"] == "server" else cfg["remote_ip"]
+            corecfg["http_direct_origin"] = f"{origin}:{cfg['port']}"
+            if cfg.get("http_direct_upload"):
+                corecfg["http_direct_upload"] = True
+
         if bool(cfg.get("ws_tls")) and cfg.get("role") == "client":
             corecfg["ws_tls"] = True
             if bool(cfg.get("sni_split")):
@@ -2452,9 +2452,9 @@ def op_tunnel(d):
             raise ValueError("bad core transport")
         obj["transport"] = transport
         if _as_bool(d.get("http_direct_return")):
-            if (transport != "ws" or d.get("cdn_carrier") != "http" or cipher == "none" or d.get("srv_cert")
+            if (transport != "ws" or cipher == "none" or d.get("srv_cert")
                     or (role == "client" and not _as_bool(d.get("ws_tls")))):
-                raise ValueError("invalid direct HTTP return configuration")
+                raise ValueError("invalid direct CDN configuration")
             obj["http_direct_return"] = True
             if role == "client" and _as_bool(d.get("http_direct_upload")):
                 obj["http_direct_upload"] = True
