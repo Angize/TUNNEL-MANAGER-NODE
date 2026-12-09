@@ -648,6 +648,34 @@ def _ordered_pool(primary, extras):
     return ordered
 
 
+_FLOW_RANGES = {"http_up_workers": (1, 96), "http_up_batch_kb": (8, 512),
+                "http_up_rate": (0, 1000), "http_streams": (1, 16)}
+
+
+def _flow_fields(d, obj, role):
+    http = obj.get("cdn_carrier") == "http"
+    chunk_up = obj.get("cdn_uplink") == "chunked"
+    ranged = obj.get("cdn_download_mode") == "chunked" or (obj.get("cdn_uplink"), obj.get("cdn_downlink")) == ("direct", "chunked")
+    client = role == "client"
+    fields = {}
+    for key, (lo, hi) in _FLOW_RANGES.items():
+        if key not in d:
+            continue
+        streams = key == "http_streams"
+        supported = obj.get("cdn_carrier") in ("http", "grpc") if streams else http or chunk_up
+        if ranged or not supported:
+            raise ValueError(f"{key} is unavailable for this carrier and path")
+        value = d[key]
+        if type(value) is not int or not lo <= value <= hi:
+            raise ValueError(f"{key} must be an integer between {lo} and {hi}")
+        if (streams or key == "http_up_rate") and not client:
+            continue
+        if key == "http_up_batch_kb" and client and not http:
+            continue
+        fields[key] = value
+    return fields
+
+
 def _core_config(cfg):
     name = cfg["name"]
     cipher = cfg["cipher"]
@@ -731,17 +759,9 @@ def _core_config(cfg):
         cdn = cfg.get("cdn_carrier")
         if cdn:
             corecfg["cdn_carrier"] = cdn
-            if cfg.get("role") == "client":
-                _shape = ("http_streams",)
-                if cdn == "http":
-                    _shape = ("http_up_workers", "http_up_batch_kb", "http_up_rate", "http_streams")
-            elif cdn == "http":
-                _shape = ("http_up_workers", "http_up_batch_kb")
-            else:
-                _shape = ()
-            for _k in _shape:
-                if cfg.get(_k):
-                    corecfg[_k] = cfg[_k]
+        for key in _FLOW_RANGES:
+            if key in cfg:
+                corecfg[key] = cfg[key]
         if cfg.get("http_direct_return"):
             origin = cfg["local_ip"] if cfg["role"] == "server" else cfg["remote_ip"]
             corecfg["http_direct_origin"] = f"{origin}:{cfg['port']}"
@@ -2501,18 +2521,7 @@ def op_tunnel(d):
                     raise ValueError("cdn_carrier grpc requires ws_tls")
                 if _cdn != "ws":
                     obj["cdn_carrier"] = _cdn
-                _up_max = {"http_up_workers": 96, "http_up_batch_kb": 512, "http_up_rate": 1000,
-                           "http_streams": 16}
-                for _k in ("http_up_workers", "http_up_batch_kb", "http_up_rate", "http_streams"):
-                    if _k in d:
-                        try:
-                            _v = int(d.get(_k) or 0)
-                        except (TypeError, ValueError):
-                            raise ValueError("bad %s" % _k)
-                        if _v < 0 or _v > _up_max[_k]:
-                            raise ValueError("%s must be between 0 and %d" % (_k, _up_max[_k]))
-                        if _v:
-                            obj[_k] = _v
+            obj.update(_flow_fields(d, obj, role))
             if _as_bool(d.get("ws_tls")):
                 obj["ws_tls"] = True
                 _has_pool = bool(d.get("ws_edge_ips")) and bool(d.get("ws_edge_snis"))

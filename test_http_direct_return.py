@@ -46,6 +46,25 @@ class HttpDirectReturn(CoreConfigFixture):
                     self.assertEqual(cfg["cdn_download_mode"], mode)
                     self.assertEqual(cfg, node._core_config(node.read_config("core1")))
 
+    def test_chunked_upload_settings_reach_the_endpoint_that_consumes_them(self):
+        for carrier in ("http", "ws", "grpc"):
+            for role in ("client", "server"):
+                with self.subTest(carrier=carrier, role=role):
+                    options = dict(http_up_workers=27, http_up_batch_kb=64, http_up_rate=0)
+                    if carrier != "ws":
+                        options["http_streams"] = 4
+                    cfg = self.apply(role, transport="ws", cdn_carrier=carrier, ws_tls=True, ws_host="cdn.example.org",
+                                     edge_ip="203.0.113.20:443", port=25303, http_direct_return=True,
+                                     cdn_uplink="chunked", cdn_downlink="chunked", **options)
+                    expected = dict(options)
+                    if role == "server":
+                        expected.pop("http_up_rate")
+                        expected.pop("http_streams", None)
+                    elif carrier != "http":
+                        expected.pop("http_up_batch_kb")
+                    self.assertEqual({k: cfg[k] for k in options if k in cfg}, expected)
+                    self.assertEqual(cfg, node._core_config(node.read_config("core1")))
+
     def test_direct_upload_is_emitted_only_by_the_dialing_node(self):
         base = dict(transport="ws", ws_tls=True, ws_host="cdn.example.org",
                     edge_ip="203.0.113.20:443", port=25303, http_direct_return=True)
